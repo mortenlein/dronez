@@ -1,0 +1,25 @@
+{
+  "name": "dronez",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "main": "dist-electron/main.js",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^7.1.2",
+    "electron": "33.0.0",
+    "electron-builder": "^26.8.1",
+    "esbuild": "^0.28.0",
+    "svelte": "^5.55.5",
+    "vite": "^8.0.12",
+    "vite-plugin-electron": "^0.29.1",
+    "vite-plugin-electron-renderer": "^0.14.7"
+  },
+  "dependencies": {
+    "tone": "^15.1.22"
+  }
+}
