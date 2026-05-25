@@ -108,7 +108,7 @@ class DroneEngine {
 
       this.chorus.start();
       this.autoPanner.start();
-      this.phaser.start();
+      // Note: Phaser has no .start() — its internal LFOs start automatically on construction
 
       this.sampler = new Tone.Sampler({
         urls: { C2: "C2.mp3", G2: "G2.mp3", C3: "C3.mp3", G3: "G3.mp3", C4: "C4.mp3" },
