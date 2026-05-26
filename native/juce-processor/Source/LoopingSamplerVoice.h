@@ -15,7 +15,7 @@
  *
  * Loop mechanics (see detailed note below the class declarations):
  *
- *   xfadeLen   = min(2048, nSrc / 4)   source samples ≈ 46 ms at 44.1 kHz
+ *   xfadeLen   = min(16384, nSrc / 3)   source samples ≈ 372 ms at 44.1 kHz
  *   crossStart = nSrc - xfadeLen
  *
  *   p < crossStart  →  normal interpolated read of buffer[p]
@@ -42,7 +42,15 @@
  *     so the fifth/sub layers swell in more slowly than the root, giving the
  *     drone a breath-in feel.  Resets to defaults (20 ms / 500 ms) after use.
  *
- * Audio-thread safety: both setters are called from processBlock (audio thread)
+ * dronez-sample-pack-v1 additions:
+ *   setNextSoundOverride (DronezSamplerSound*) — allows PluginProcessor to
+ *     pre-select a specific sample variation before injecting the note-on.
+ *     The voice uses this sound instead of the one passed by the Synthesiser in
+ *     startNote(), enabling random round-robin variation selection at spawn time.
+ *     Resets to nullptr after each use.  No heap allocation.
+ *     If nullptr (default), the Synthesiser-assigned sound is used as before.
+ *
+ * Audio-thread safety: all setters are called from processBlock (audio thread)
  * before renderNextBlock — no cross-thread access.
  */
 
@@ -116,6 +124,43 @@ public:
         pendingRelease = juce::jmax (0.001f, releaseSecs);
     }
 
+    // dronez-juce-drone-cloud-v1:
+    // Call BEFORE injecting the note-on.  Gives this voice a finite lifetime:
+    // after holdSecs from note start, the voice triggers its own ADSR release
+    // and self-clears once the tail expires.  This is the heart of asynchronous
+    // voice cycling — each voice plays a short overlapping span and disappears,
+    // so no single sample-loop cycle is ever heard end-to-end.
+    // Pass a negative value (the default) for an immortal sustain (legacy/MIDI).
+    // Resets to immortal after each startNote().
+    void setNextLifetime (float holdSecs) noexcept
+    {
+        pendingLifetimeSecs = holdSecs;
+    }
+
+    // Call BEFORE injecting the note-on.  Adds a small pitch offset in cents so
+    // overlapping voices at the same MIDI note drift against each other, killing
+    // any phase-locked "same sample restarting" perception and adding warmth.
+    // Resets to 0 after each startNote().
+    void setNextDetuneCents (float cents) noexcept
+    {
+        pendingDetuneCents = cents;
+    }
+
+    // dronez-sample-pack-v1:
+    // Call BEFORE injecting the note-on.  Overrides which DronezSamplerSound this
+    // voice plays, bypassing the Synthesiser's automatic sound-selection logic.
+    // Used by PluginProcessor::spawnLayerVoice to pick a random variation from the
+    // loaded set for this note slot — enabling round-robin variation selection
+    // without any structural change to the Synthesiser's voice routing.
+    //
+    // The pointer must remain valid for the voice's lifetime (guaranteed: sounds
+    // are owned by the Synthesiser via ref-counted Ptrs and outlive all voices).
+    // Resets to nullptr after each startNote().
+    void setNextSoundOverride (DronezSamplerSound* s) noexcept
+    {
+        pendingSoundOverride = s;
+    }
+
     //==========================================================================
     bool canPlaySound (juce::SynthesiserSound* sound) override
     {
@@ -129,7 +174,20 @@ public:
                     juce::SynthesiserSound* sound,
                     int  /*currentPitchWheelPosition*/) override
     {
-        playingSound = dynamic_cast<DronezSamplerSound*>(sound);
+        // dronez-sample-pack-v1: if a sound override was pre-set by the spawner,
+        // use it instead of the Synthesiser-assigned sound.  This is how random
+        // variation selection works — the spawner picks a variation and sets it on
+        // all voices; the one that receives this startNote() uses it.
+        if (pendingSoundOverride != nullptr)
+        {
+            playingSound        = pendingSoundOverride;
+            pendingSoundOverride = nullptr;
+        }
+        else
+        {
+            playingSound = dynamic_cast<DronezSamplerSound*>(sound);
+        }
+
         if (playingSound == nullptr) return;
 
         noteGain = velocity;
@@ -145,7 +203,7 @@ public:
             if (audioBuf != nullptr)
             {
                 const int nSrc       = audioBuf->getNumSamples();
-                const int xfadeLen   = std::min (2048, nSrc / 4);
+                const int xfadeLen   = std::min (16384, nSrc / 3);
                 const int crossStart = nSrc - xfadeLen;
                 sourceSamplePosition = (double) (int) (pendingStartOffset01 * (float) crossStart);
             }
@@ -160,6 +218,19 @@ public:
         const double outRate   = getSampleRate();
         pitchRatio = std::pow (2.0, semitones / 12.0)
                      * ((outRate > 0.0 && srcRate > 0.0) ? (srcRate / outRate) : 1.0);
+
+        // Per-voice detune (cents) — applied multiplicatively to the pitch ratio.
+        if (pendingDetuneCents != 0.0f)
+            pitchRatio *= std::pow (2.0, (double) pendingDetuneCents / 1200.0);
+        pendingDetuneCents = 0.0f;   // consume and reset
+
+        // Finite lifetime: convert holdSecs to a sample countdown.
+        // Negative → immortal (legacy MIDI sustain).  Counted from note start;
+        // when it reaches zero the voice releases itself in renderNextBlock.
+        lifeSamples = (pendingLifetimeSecs >= 0.0f)
+                          ? (int) (pendingLifetimeSecs * getSampleRate())
+                          : -1;
+        pendingLifetimeSecs = -1.0f;   // consume and reset to immortal
 
         // ── ADSR ───────────────────────────────────────────────────────────────
         juce::ADSR::Parameters ep;
@@ -188,6 +259,7 @@ public:
             clearCurrentNote();
             playingSound         = nullptr;
             sourceSamplePosition = 0.0;
+            lifeSamples          = -1;
             adsr.reset();
         }
     }
@@ -207,8 +279,9 @@ public:
         if (nSrc < 4) return;
 
         // Crossfade window: last xfadeLen source samples blend into the first xfadeLen.
-        // min(2048, nSrc/4) keeps it proportional for very short samples.
-        const int xfadeLen   = std::min (2048, nSrc / 4);
+        // min(16384, nSrc/3) ≈ 372 ms at 44.1 kHz — long enough to mask loop seams
+        // in sustained cello material without consuming more than 1/3 of the buffer.
+        const int xfadeLen   = std::min (16384, nSrc / 3);
         const int crossStart = nSrc - xfadeLen;
         const int outCh      = outputBuffer.getNumChannels();
 
@@ -217,6 +290,15 @@ public:
 
         while (--numSamples >= 0)
         {
+            // Finite-lifetime auto-release: once the hold span elapses, begin the
+            // ADSR release so this voice fades out and self-clears.  Decorrelated
+            // spawn timing means each layer's voices release at different moments.
+            if (lifeSamples > 0)
+            {
+                if (--lifeSamples == 0)
+                    adsr.noteOff();
+            }
+
             const float envGain = adsr.getNextSample() * noteGain;
             float sL, sR;
 
@@ -289,9 +371,16 @@ private:
     juce::ADSR           adsr;
 
     // Pending one-shot overrides consumed in startNote() and reset to defaults.
-    float pendingStartOffset01 = 0.0f;  // 0 = head of buffer; set by setNextStartOffset
-    float pendingAttack        = 0.02f; // seconds
-    float pendingRelease       = 0.5f;  // seconds
+    float               pendingStartOffset01  = 0.0f;    // 0 = head of buffer
+    float               pendingAttack         = 0.02f;   // seconds
+    float               pendingRelease        = 0.5f;    // seconds
+    float               pendingDetuneCents    = 0.0f;    // cents
+    float               pendingLifetimeSecs   = -1.0f;   // <0 = immortal
+    // dronez-sample-pack-v1: nullptr = use Synthesiser-assigned sound (default path)
+    DronezSamplerSound* pendingSoundOverride  = nullptr;
+
+    // Active-voice finite lifetime countdown (samples).  -1 = immortal.
+    int   lifeSamples          = -1;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (LoopingSamplerVoice)
 };

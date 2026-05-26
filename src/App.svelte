@@ -1,109 +1,251 @@
 <script>
-  import { droneEngine } from './audio/DroneEngine';
+  /**
+   * App.svelte — Orchestration layer.
+   *
+   * Owns:
+   *  - Audio engine lifecycle (init, play/stop)
+   *  - Root note / octave (shared by NoteGrid and PatternEngine)
+   *  - Background atmosphere reactive vars (need washAmount + crescendo state)
+   *  - Keyboard handler
+   *
+   * Audio-specific behaviour lives in DroneEngine / PatternEngine.
+   * UI sections are split into components under src/components/.
+   */
+  import { droneEngine }   from './audio/DroneEngine.js';
+  import { patternEngine } from './audio/PatternEngine.js';
   import { onMount, onDestroy } from 'svelte';
+  import { midiManager }  from './midi/MidiManager.js';
+  import { TOGGLE_NOTES, TOGGLE_NOTE_THRESHOLD, NOTE_NAMES,
+           CHOP_INTERVAL_MIN, CHOP_INTERVAL_MAX } from './midi/midiMappings.js';
 
-  // ── Core State ────────────────────────────────────────────────────────────
-  let isStarted       = false;
-  let isInitializing  = false;
-  let isPlaying       = false;
-  let isLoaded        = false;
-  let useHarmonics    = false;
-  let useGhosts       = false;
-  let washAmount      = 0.8;
-  let gritAmount      = 0.1;
-  let currentNote     = "G";
-  let currentOctave   = 2;
-  let currentPreset   = 'lush';
+  import Transport       from './components/Transport.svelte';
+  import PresetSelector  from './components/PresetSelector.svelte';
+  import NoteGrid        from './components/NoteGrid.svelte';
+  import FxRack          from './components/FxRack.svelte';
+  import ChopPanel       from './components/ChopPanel.svelte';
+  import CrescendoPanel  from './components/CrescendoPanel.svelte';
+  import PatternPanel    from './components/PatternPanel.svelte';
+  import BloomPanel      from './components/BloomPanel.svelte';
+  import ScenePanel      from './components/ScenePanel.svelte';
+  import ShortcutStrip   from './components/ShortcutStrip.svelte';
+  import MidiPanel       from './components/MidiPanel.svelte';
+  import { factoryScenes } from './audio/scenePresets.js';
 
-  // ── Chop State ────────────────────────────────────────────────────────────
-  let isChopping   = false;
-  let chopInterval = 0.25;   // seconds (0.05–2.0)
-  let chopMode     = 'fixed'; // 'fixed' | 'random'
+  // ── Engine state ─────────────────────────────────────────────────────────
+  let isStarted      = false;
+  let isInitializing = false;
+  let isLoaded       = false;
+  let isPlaying      = false;
+  let isPatternReady = false;
+  /** Non-null when audio engine init fails — shown inline instead of alert(). */
+  let initError      = null;
 
-  // ── FX Rack State ─────────────────────────────────────────────────────────
-  let phaserWet        = 0;
-  let bitCrusherBits   = 8;
-  let bitCrusherWet    = 0;
-  let pingPongDelayTime = 0.3;
-  let pingPongFeedback = 0.3;
-  let pingPongWet      = 0;
+  // ── Drone parameters ──────────────────────────────────────────────────────
+  let useHarmonics  = false;
+  let useGhosts     = false;
+  let currentNote   = 'G';
+  let currentOctave = 2;
+  let currentPreset = 'lush';
 
-  // ── Crescendo State ───────────────────────────────────────────────────────
-  let crescendoDuration = 30;
+  // ── FX: wash/grit live here so bg colour can read them ────────────────────
+  let washAmount = 0.8;
+  let gritAmount = 0.1;
+
+  // ── Crescendo state (bubbles up from CrescendoPanel for bg colour) ────────
   let isCrescendoing    = false;
-  let crescendoCountdown = 0;
-  let crescendoProgress  = 0;
-  let _crescendoTick    = null;
+  let crescendoProgress = 0;
 
-  // ── Note Maps ─────────────────────────────────────────────────────────────
-  const noteNames = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
-  const octaves   = [1, 2, 3, 4];
+  // ── Bloom (bubbles up from BloomPanel for bg colour) ─────────────────────
+  let bloomAmount = 0;
 
-  const keyMap = {
-    'a': 'C', 'w': 'C#', 's': 'D', 'e': 'D#', 'd': 'E',
-    'f': 'F', 't': 'F#', 'g': 'G', 'y': 'G#', 'h': 'A', 'u': 'A#', 'j': 'B'
-  };
-  const codeMap = {
-    'Numpad7': 'C', 'Numpad8': 'C#', 'Numpad9': 'D',
-    'Numpad4': 'D#', 'Numpad5': 'E', 'Numpad6': 'F',
-    'Numpad1': 'F#', 'Numpad2': 'G', 'Numpad3': 'G#',
-    'Numpad0': 'A', 'NumpadDecimal': 'A#', 'NumpadEnter': 'B'
-  };
+  // ── Panel active states (bound two-way for ShortcutStrip status pips) ────
+  let isPatternPlaying = false;
+  let isChopping       = false;
 
-  // ── Background Atmosphere ─────────────────────────────────────────────────
-  // During crescendo, the bg bleeds from cool blue toward ember red
+  // ── MIDI state ───────────────────────────────────────────────────────────
+  let midiAvailable   = false;   // Web MIDI API granted
+  let midiConnected   = false;   // a device is live
+  let midiDevices     = [];      // [{ id, name }]
+  let midiSelectedId  = null;    // id of the selected device
+  let midiDeviceName  = null;    // friendly name of the connected device
+  let midiPanelRef;               // ref for flashActivity()
+
+  // ── Background atmosphere ─────────────────────────────────────────────────
+  // Crescendo:  blue → ember red arc
+  // Bloom:      nudges toward warmer violet / lifts lightness (ethereal glow)
+  // Wash:       base blue-purple depth
   $: bgHue = isCrescendoing
     ? 210 - crescendoProgress * 195
-    : 210 + (washAmount * 40);
+    : 210 + (washAmount * 40) + (bloomAmount * 30);
   $: bgLightness = isCrescendoing
     ? Math.max(8, 90 - (washAmount * 70) - crescendoProgress * 25)
-    : 90 - (washAmount * 70);
-  $: bgSat = isCrescendoing ? 70 + crescendoProgress * 20 : 60;
+    : Math.min(78, 90 - (washAmount * 70) + bloomAmount * 12);
+  $: bgSat  = isCrescendoing
+    ? 70 + crescendoProgress * 20
+    : 60 + bloomAmount * 15;
   $: bgVar1 = `hsl(${bgHue}, ${bgSat}%, ${bgLightness}%)`;
   $: bgVar2 = `hsl(${bgHue + 15}, ${bgSat}%, ${Math.max(6, bgLightness - 15)}%)`;
 
+  // ── Keyboard maps ─────────────────────────────────────────────────────────
+  const keyMap = {
+    'a':'C','w':'C#','s':'D','e':'D#','d':'E','f':'F',
+    't':'F#','g':'G','y':'G#','h':'A','u':'A#','j':'B',
+  };
+  const codeMap = {
+    'Numpad7':'C','Numpad8':'C#','Numpad9':'D',
+    'Numpad4':'D#','Numpad5':'E','Numpad6':'F',
+    'Numpad1':'F#','Numpad2':'G','Numpad3':'G#',
+    'Numpad0':'A','NumpadDecimal':'A#','NumpadEnter':'B',
+  };
+
   // ── Lifecycle ─────────────────────────────────────────────────────────────
   onMount(() => {
-    const checkLoaded = setInterval(() => {
-      if (droneEngine.isLoaded) { isLoaded = true; clearInterval(checkLoaded); }
+    // Poll until drone sampler is buffered; stops itself.
+    const poll = setInterval(() => {
+      if (droneEngine.isLoaded) { isLoaded = true; clearInterval(poll); }
     }, 100);
+
+    // ── MIDI init ────────────────────────────────────────────────────────
+    // Set up callbacks before init() so they're ready when devices are found.
+    // These close over App's reactive variables — Svelte compiles them to
+    // $$invalidate calls, so assignments here update the UI correctly.
+
+    midiManager.onNoteOn = (note, velocity) => {
+      if (!isStarted || !isLoaded) return;
+
+      // Toggle notes (above standard piano range — see midiMappings.js)
+      if (note >= TOGGLE_NOTE_THRESHOLD) {
+        const action = TOGGLE_NOTES[note];
+        if      (action === 'pattern') patternPanelRef?.toggle();
+        else if (action === 'chop')    chopPanelRef?.toggle();
+        else if (action === 'panic')   panic();
+        return;
+      }
+
+      // Root note + octave change from MIDI note number
+      // MIDI note 60 = C4 (middle C); octave clamped to 1–5
+      const newNote   = NOTE_NAMES[note % 12];
+      const newOctave = Math.max(1, Math.min(5, Math.floor(note / 12) - 1));
+      currentNote   = newNote;
+      currentOctave = newOctave;
+      if (isPlaying) droneEngine.playDrone(currentNote + currentOctave, useHarmonics, useGhosts);
+    };
+
+    midiManager.onCC = (cc, value) => {
+      // Normalize 0-127 → 0.0-1.0
+      const v = value / 127;
+      switch (cc) {
+        case 1: bloomAmount = v;                                                    break;
+        case 2: washAmount  = v;                                                    break;
+        case 3: gritAmount  = v;                                                    break;
+        case 4: patternEngine.setVolume(v);                                         break;
+        case 5: chopPanelRef?.setIntervalFromMidi(CHOP_INTERVAL_MIN + v * (CHOP_INTERVAL_MAX - CHOP_INTERVAL_MIN)); break;
+      }
+    };
+
+    midiManager.onActivity = () => { midiPanelRef?.flashActivity(); };
+
+    midiManager.onDevicesChanged = () => {
+      midiDevices    = midiManager.getInputDevices();
+      midiConnected  = midiManager.isConnected;
+      midiDeviceName = midiManager.connectedName;
+    };
+
+    midiManager.onConnectionChange = () => {
+      midiConnected  = midiManager.isConnected;
+      midiDeviceName = midiManager.connectedName;
+      midiSelectedId = midiManager.selectedId;
+    };
+
+    // Non-blocking — MIDI unavailability never prevents audio init
+    midiManager.init().then(available => {
+      midiAvailable  = available;
+      if (available) {
+        midiDevices    = midiManager.getInputDevices();
+        midiConnected  = midiManager.isConnected;
+        midiDeviceName = midiManager.connectedName;
+        midiSelectedId = midiManager.selectedId;
+      }
+    });
   });
 
   onDestroy(() => {
-    if (_crescendoTick) clearInterval(_crescendoTick);
+    // Remove MIDI callbacks so they don't fire against a destroyed component
+    midiManager.onNoteOn          = null;
+    midiManager.onCC              = null;
+    midiManager.onActivity        = null;
+    midiManager.onDevicesChanged  = null;
+    midiManager.onConnectionChange = null;
   });
 
-  // ── Reactive FX Bindings ──────────────────────────────────────────────────
-  $: if (isStarted) droneEngine.setWash(washAmount);
-  $: if (isStarted) droneEngine.setGrit(gritAmount);
-  $: if (isStarted) droneEngine.setPhaser(phaserWet);
-  $: if (isStarted) droneEngine.setBitCrusher(bitCrusherBits, bitCrusherWet);
-  $: if (isStarted) droneEngine.setPingPongDelay(pingPongDelayTime, pingPongFeedback, pingPongWet);
-
-  // ── Keyboard Handler ──────────────────────────────────────────────────────
+  // ── Keyboard handler ──────────────────────────────────────────────────────
   function handleKeydown(e) {
+    // Never fire shortcuts while typing in text inputs, search boxes, selects, etc.
+    const tag = e.target?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+    // Escape = PANIC (works even before full init to clear any runaway state)
+    if (e.key === 'Escape') { panic(); return; }
+
     if (!isStarted || !isLoaded) return;
+
     if (e.code === 'Space') { e.preventDefault(); togglePlay(); return; }
-    if (keyMap[e.key.toLowerCase()]) {
-      handleNoteChange(keyMap[e.key.toLowerCase()]);
-    } else if (codeMap[e.code]) {
-      handleNoteChange(codeMap[e.code]);
+
+    const key = e.key?.toLowerCase();
+
+    // ── Performance shortcuts ────────────────────────────────────────────
+    if (key === 'b') { toggleBloomKey(); return; }
+    if (key === 'c') { chopPanelRef?.toggle(); return; }
+    if (key === 'p') { patternPanelRef?.toggle(); return; }
+
+    // ── Factory scene recall (1–5) ───────────────────────────────────────
+    if (/^[1-5]$/.test(key)) {
+      const scene = factoryScenes[parseInt(key) - 1];
+      if (scene) applyScene(scene);
+      return;
     }
+
+    // ── Note shortcuts (piano layout) ────────────────────────────────────
+    if (keyMap[key])         handleNoteChange(keyMap[key]);
+    else if (codeMap[e.code]) handleNoteChange(codeMap[e.code]);
   }
 
-  // ── Audio Init ────────────────────────────────────────────────────────────
+  /** B key: toggle bloom between 0 and 0.7. */
+  function toggleBloomKey() {
+    bloomAmount = bloomAmount > 0.05 ? 0 : 0.7;
+  }
+
+  // ── Audio init ────────────────────────────────────────────────────────────
   async function toggleStart() {
     if (isInitializing) return;
     isInitializing = true;
+    initError      = null;
     try {
-      const success = await droneEngine.start();
-      if (success) {
+      // Start drone engine (resumes AudioContext, loads sampler, awaits Tone.loaded)
+      const ok = await droneEngine.start();
+      if (ok) {
+        // Init pattern sampler now that AudioContext is running.
+        // Tone.loaded() inside DroneEngine.start() already resolved — calling
+        // patternEngine.initSampler() after that means a second, smaller load.
+        patternEngine.initSampler();
+        // Poll until pattern sampler object exists (max 30 attempts = 3 s).
+        let attempts = 0;
+        const patPoll = setInterval(() => {
+          attempts++;
+          if (patternEngine._sampler || attempts > 30) {
+            patternEngine.markReady();
+            isPatternReady = !!patternEngine._sampler;
+            clearInterval(patPoll);
+          }
+        }, 100);
         isStarted = true;
       } else {
-        alert("Failed to initialize audio engine. Check your internet connection for samples.");
+        // DroneEngine stores a human-readable message on load failure.
+        initError = droneEngine.loadErrorMessage
+          || 'Audio engine failed to initialise. Check that .mp3 files exist in public/samples/cello/.';
       }
     } catch (e) {
-      alert("An unexpected error occurred: " + e.message);
+      initError = 'Unexpected audio error: ' + e.message;
     } finally {
       isInitializing = false;
     }
@@ -113,11 +255,12 @@
   function togglePlay() {
     if (!isStarted || !isLoaded) return;
     if (isPlaying) {
+      // Drone stop also halts Transport — PatternPanel will auto-stop via reactive.
       droneEngine.stopDrone();
-      isChopping = false;
-      _clearCrescendo();
     } else {
       droneEngine.playDrone(currentNote + currentOctave, useHarmonics, useGhosts);
+      // If pattern engine was playing, it needs Part rebuilt after Transport restart.
+      patternEngine.restartPartIfPlaying();
     }
     isPlaying = !isPlaying;
   }
@@ -142,84 +285,121 @@
     if (isPlaying) droneEngine.playDrone(currentNote + currentOctave, useHarmonics, useGhosts);
   }
 
-  // ── Presets ───────────────────────────────────────────────────────────────
+  // ── Preset (drone tone colour) ────────────────────────────────────────────
+  // ── MIDI device selection ─────────────────────────────────────────────────
+
+  function handleMidiDeviceSelect(id) {
+    midiManager.connectDevice(id);
+    midiSelectedId = midiManager.selectedId;
+    midiConnected  = midiManager.isConnected;
+    midiDeviceName = midiManager.connectedName;
+  }
+
+  function handleMidiRescan() {
+    midiManager.rescan().then(() => {
+      midiDevices    = midiManager.getInputDevices();
+      midiConnected  = midiManager.isConnected;
+      midiDeviceName = midiManager.connectedName;
+    });
+  }
+
+  /** FxRack ref used to sync slider visuals when a preset is applied. */
+  let fxRackRef;
+  /** PatternPanel ref used for scene capture/restore and keyboard shortcut. */
+  let patternPanelRef;
+  /** ChopPanel ref used for keyboard shortcut and panic. */
+  let chopPanelRef;
+  /** CrescendoPanel ref used for panic to clear its internal timer. */
+  let crescendoPanelRef;
+
   function setPreset(preset) {
     currentPreset = preset;
     droneEngine.setPreset(preset);
-    // Sync FX rack state so sliders reflect what the preset applied
-    switch (preset) {
-      case 'space': phaserWet = 0.5; bitCrusherWet = 0; break;
-      case 'dark':  phaserWet = 0;   bitCrusherWet = 0.4; bitCrusherBits = 5; break;
-      case 'lofi':  phaserWet = 0;   bitCrusherWet = 0.15; bitCrusherBits = 8; break;
-      default:      phaserWet = 0;   bitCrusherWet = 0; break;
-    }
+    if (fxRackRef) fxRackRef.syncToPreset(preset);
   }
 
-  // ── Chop ──────────────────────────────────────────────────────────────────
-  function toggleChop() {
-    isChopping = !isChopping;
-    if (isChopping) {
-      droneEngine.startChop(chopInterval, chopMode);
-    } else {
-      droneEngine.stopChop();
-    }
-  }
+  // ── Panic / Stop All ─────────────────────────────────────────────────────
 
-  function setChopMode(mode) {
-    chopMode = mode;
-    if (isChopping) droneEngine.startChop(chopInterval, chopMode);
-  }
+  /**
+   * Hard-stop all audio and reset every piece of UI state.
+   *
+   * Order matters:
+   *   1. stopChop first so its gain restoration doesn't fight the silence.
+   *   2. stopDrone calls stopChop + stopCrescendo internally, but we also
+   *      call them explicitly on engines that have their own chop gain.
+   *   3. Cancel crescendo via ref so CrescendoPanel's local timer is also cleared.
+   *   4. Stop pattern and its chop via refs so panel UI states reset.
+   *   5. Reset bloom — engine setBloom calls happen reactively after bloomAmount changes.
+   *
+   * JUCE migration: map this to a single MIDI panic message / plugin reset.
+   */
+  function panic() {
+    // Stop chop on all engines first (restores gains before drone cuts out)
+    droneEngine.stopChop();
+    patternEngine.stopChop();
 
-  function onChopIntervalChange() {
-    if (isChopping) droneEngine.startChop(chopInterval, chopMode);
-  }
-
-  function chopIntervalLabel(s) {
-    if (s <= 0.07)  return '1/16';
-    if (s <= 0.15)  return '1/8';
-    if (s <= 0.35)  return '1/4';
-    if (s <= 0.65)  return '1/2';
-    if (s <= 1.2)   return '1 bar';
-    return '2 bars';
-  }
-
-  // ── Crescendo ─────────────────────────────────────────────────────────────
-  function triggerCrescendo() {
-    if (!isPlaying) return;
-
-    if (isCrescendoing) {
-      droneEngine.stopCrescendo();
-      _clearCrescendo();
-      return;
+    // Stop drone (also calls stopChop + stopCrescendo on DroneEngine internally)
+    if (isPlaying) {
+      droneEngine.stopDrone();
+      isPlaying = false;
     }
 
-    const success = droneEngine.startCrescendo(
-      crescendoDuration,
-      () => { /* onPeak: handled by engine */ },
-      () => { _clearCrescendo(); } // onComplete
-    );
+    // Cancel crescendo via panel ref so its countdown timer and local state clear
+    crescendoPanelRef?.cancel();
 
-    if (success) {
-      isCrescendoing    = true;
-      crescendoCountdown = crescendoDuration;
-      crescendoProgress  = 0;
+    // Stop pattern and chop panels (resets their local UI states via exported methods)
+    patternPanelRef?.stop();
+    chopPanelRef?.stop();
 
-      _crescendoTick = setInterval(() => {
-        crescendoCountdown = Math.max(0, crescendoCountdown - 0.1);
-        crescendoProgress  = 1 - (crescendoCountdown / crescendoDuration);
-        if (crescendoCountdown <= 0) {
-          clearInterval(_crescendoTick);
-          _crescendoTick = null;
-        }
-      }, 100);
-    }
+    // Return bloom to zero (reactive $: in BloomPanel pushes to engines)
+    bloomAmount = 0;
   }
 
-  function _clearCrescendo() {
-    if (_crescendoTick) { clearInterval(_crescendoTick); _crescendoTick = null; }
-    isCrescendoing     = false;
-    crescendoCountdown = 0;
-    crescendoProgress  = 0;
+  // ── Scene capture / restore ───────────────────────────────────────────────
+
+  /** Capture the full current performance state as a scene object. */
+  function captureScene() {
+    return {
+      id: Date.now(),
+      factory: false,
+      name: 'Scene',
+      note: currentNote,
+      octave: currentOctave,
+      dronePreset: currentPreset,
+      harmonics: useHarmonics,
+      ghosts: useGhosts,
+      wash: washAmount,
+      grit: gritAmount,
+      bloom: bloomAmount,
+      fx:      fxRackRef      ? fxRackRef.getState()      : {},
+      pattern: patternPanelRef ? patternPanelRef.getState() : {},
+    };
+  }
+
+  /** Restore all app state from a saved scene. */
+  function applyScene(scene) {
+    if (scene.note      !== undefined) currentNote   = scene.note;
+    if (scene.octave    !== undefined) currentOctave = scene.octave;
+    if (scene.harmonics !== undefined) useHarmonics  = scene.harmonics;
+    if (scene.ghosts    !== undefined) useGhosts     = scene.ghosts;
+    if (scene.wash      !== undefined) washAmount    = scene.wash;
+    if (scene.grit      !== undefined) gritAmount    = scene.grit;
+    if (scene.bloom     !== undefined) bloomAmount   = scene.bloom;
+
+    // Preset changes also sync FX rack slider visuals to preset defaults,
+    // then we override with the scene's saved FX values below.
+    if (scene.dronePreset !== undefined) setPreset(scene.dronePreset);
+
+    // FX rack: apply after preset so scene values win over preset defaults.
+    if (fxRackRef && scene.fx) fxRackRef.setState(scene.fx);
+
+    // Pattern panel: setState handles playing state gracefully.
+    if (patternPanelRef && scene.pattern) patternPanelRef.setState(scene.pattern);
+
+    // Re-trigger drone if playing so new note/octave/harmonics/ghosts take effect.
+    if (isPlaying) {
+      droneEngine.playDrone(currentNote + currentOctave, useHarmonics, useGhosts);
+    }
   }
 </script>
 
@@ -233,220 +413,127 @@
 
   <div class="container">
     {#if !isStarted}
-      <button
-        class="big-button"
-        class:busy={isInitializing}
-        disabled={isInitializing}
-        on:click={toggleStart}
-      >
-        {isInitializing ? "BUSY..." : "INITIALIZE AUDIO"}
-      </button>
+      <div class="init-area">
+        <button
+          class="big-button"
+          class:busy={isInitializing}
+          disabled={isInitializing}
+          on:click={toggleStart}
+        >
+          {isInitializing ? 'LOADING SAMPLES…' : 'INITIALIZE AUDIO'}
+        </button>
+
+        {#if initError}
+          <div class="init-error" role="alert">
+            <span class="init-error-icon">⚠</span>
+            <p>{initError}</p>
+            <p class="init-error-hint">
+              Place <code>C2 G2 C3 G3 C4 .mp3</code> in
+              <code>public/samples/cello/</code> then click INITIALIZE AUDIO again.
+            </p>
+          </div>
+        {/if}
+      </div>
     {:else}
+      <div class="controls-wrapper">
+      <!-- ── MIDI status bar (full width) ────────────────────── -->
+      <MidiPanel
+        bind:this={midiPanelRef}
+        isAvailable={midiAvailable}
+        isConnected={midiConnected}
+        devices={midiDevices}
+        selectedId={midiSelectedId}
+        deviceName={midiDeviceName}
+        onSelectDevice={handleMidiDeviceSelect}
+        onRescan={handleMidiRescan}
+      />
+
+      <!-- ── Scene bar (full width) ──────────────────────────── -->
+      <ScenePanel
+        {isStarted}
+        onCapture={captureScene}
+        onApply={applyScene}
+      />
+
+      <!-- ── Performance HUD: status + key guide + panic ─────── -->
+      <ShortcutStrip
+        {isStarted}
+        {isPlaying}
+        {isPatternPlaying}
+        {isChopping}
+        {bloomAmount}
+        onPanic={panic}
+      />
+
       <div class="controls">
 
         <!-- ══════════════════ LEFT COLUMN ══════════════════ -->
         <div class="col-left">
 
-          <!-- Transport -->
-          <section class="transport">
-            <button
-              class="play-button"
-              class:playing={isPlaying}
-              class:loading={!isLoaded}
-              disabled={!isLoaded}
-              on:click={togglePlay}
-            >
-              {#if !isLoaded}
-                LOADING SAMPLES...
-              {:else}
-                {isPlaying ? "STOP DRONE (SPACE)" : "START DRONE (SPACE)"}
-              {/if}
-            </button>
+          <Transport
+            {isPlaying}
+            {isLoaded}
+            {useHarmonics}
+            {useGhosts}
+            onTogglePlay={togglePlay}
+            onToggleHarmonics={toggleHarmonics}
+            onToggleGhosts={toggleGhosts}
+          />
 
-            <div class="toggle-group">
-              <button class="harmonics-toggle" class:active={useHarmonics} on:click={toggleHarmonics}>
-                POWER: {useHarmonics ? "ON" : "OFF"}
-              </button>
-              <button class="ghosts-toggle harmonics-toggle" class:active={useGhosts} on:click={toggleGhosts}>
-                GHOSTS: {useGhosts ? "ON" : "OFF"}
-              </button>
-            </div>
+          <PresetSelector
+            {currentPreset}
+            onSelectPreset={setPreset}
+          />
 
-            <div class="preset-group">
-              <button class:active={currentPreset === 'lush'}   on:click={() => setPreset('lush')}>LUSH</button>
-              <button class:active={currentPreset === 'lofi'}   on:click={() => setPreset('lofi')}>LOFI</button>
-              <button class:active={currentPreset === 'radio'}  on:click={() => setPreset('radio')}>RADIO</button>
-              <button class:active={currentPreset === 'space'}  on:click={() => setPreset('space')}>SPACE</button>
-              <button class:active={currentPreset === 'dark'}   on:click={() => setPreset('dark')}>DARK</button>
-              <button class:active={currentPreset === 'bright'} on:click={() => setPreset('bright')}>BRIGHT</button>
-            </div>
-          </section>
+          <BloomPanel
+            {isStarted}
+            bind:bloomAmount
+          />
 
-          <!-- Chop / Stutter -->
-          <section class="chop-section" class:active={isChopping}>
-            <h3>CHOP</h3>
-            <button
-              class="chop-toggle"
-              class:active={isChopping}
-              on:click={toggleChop}
-            >
-              {isChopping ? "CHOPPING" : "OFF"}
-            </button>
+          <ChopPanel
+            bind:this={chopPanelRef}
+            bind:isChopping
+            {isPlaying}
+          />
 
-            <div class="chop-modes">
-              <button class:active={chopMode === 'fixed'}  on:click={() => setChopMode('fixed')}>FIXED</button>
-              <button class:active={chopMode === 'random'} on:click={() => setChopMode('random')}>RANDOM</button>
-            </div>
-
-            <div class="control-group tight">
-              <label for="chop-interval">
-                INTERVAL: <span class="chop-label">{chopIntervalLabel(chopInterval)}</span>
-                <span class="chop-ms">({Math.round(chopInterval * 1000)}ms)</span>
-              </label>
-              <input
-                id="chop-interval"
-                type="range" min="0.05" max="2.0" step="0.01"
-                bind:value={chopInterval}
-                on:input={onChopIntervalChange}
-              />
-            </div>
-          </section>
-
-          <!-- Crescendo -->
-          <section class="crescendo-section" class:firing={isCrescendoing}>
-            <h3>CRESCENDO</h3>
-
-            <div class="control-group tight">
-              <label for="cres-dur">
-                DURATION: {crescendoDuration}s
-              </label>
-              <input
-                id="cres-dur"
-                type="range" min="5" max="120" step="1"
-                bind:value={crescendoDuration}
-                disabled={isCrescendoing}
-              />
-            </div>
-
-            {#if isCrescendoing}
-              <div class="countdown-display">
-                <span class="countdown-num">{crescendoCountdown.toFixed(1)}</span>
-                <span class="countdown-unit">SEC</span>
-                <div class="countdown-bar">
-                  <div class="countdown-fill" style="width: {crescendoProgress * 100}%"></div>
-                </div>
-              </div>
-            {/if}
-
-            <button
-              class="crescendo-trigger"
-              class:firing={isCrescendoing}
-              disabled={!isPlaying}
-              on:click={triggerCrescendo}
-            >
-              {isCrescendoing ? "⬛ CANCEL" : "▲ TRIGGER CRESCENDO"}
-            </button>
-
-            {#if !isPlaying}
-              <p class="hint">Start the drone first.</p>
-            {/if}
-          </section>
+          <CrescendoPanel
+            bind:this={crescendoPanelRef}
+            {isPlaying}
+            bind:isCrescendoing
+            bind:crescendoProgress
+          />
 
         </div>
 
         <!-- ══════════════════ RIGHT COLUMN ══════════════════ -->
         <div class="col-right">
 
-          <!-- Note picker -->
-          <section class="notes">
-            <h3>CHROMATIC KEY (A-J / NUMPAD)</h3>
-            <div class="note-grid">
-              {#each noteNames as note}
-                <button
-                  class:active={currentNote === note}
-                  class:breathing={isPlaying && currentNote === note}
-                  on:click={() => handleNoteChange(note)}
-                >
-                  {note}
-                </button>
-              {/each}
-            </div>
+          <NoteGrid
+            {currentNote}
+            {currentOctave}
+            {isPlaying}
+            onNoteChange={handleNoteChange}
+            onOctaveChange={handleOctaveChange}
+          />
 
-            <h3 style="margin-top: 2rem;">OCTAVE</h3>
-            <div class="octave-grid">
-              {#each octaves as oct}
-                <button class:active={currentOctave === oct} on:click={() => handleOctaveChange(oct)}>
-                  {oct}
-                </button>
-              {/each}
-            </div>
-          </section>
+          <FxRack
+            bind:this={fxRackRef}
+            {isStarted}
+            bind:washAmount
+            bind:gritAmount
+          />
 
-          <!-- Sliders -->
-          <section class="sliders">
-            <div class="control-group">
-              <label for="wash">THE WASH: {Math.round(washAmount * 100)}%</label>
-              <input id="wash" type="range" min="0" max="1" step="0.01" bind:value={washAmount} />
-              <p class="hint">Dissolves the cello into an infinite, atmospheric ocean.</p>
-            </div>
-
-            <div class="control-group">
-              <label for="grit">GRIT: {Math.round(gritAmount * 100)}%</label>
-              <input id="grit" type="range" min="0" max="1" step="0.01" bind:value={gritAmount} />
-              <p class="hint">Adds woody saturation and harmonic texture.</p>
-            </div>
-          </section>
-
-          <!-- FX Rack -->
-          <section class="fx-section">
-            <h3>FX RACK</h3>
-
-            <div class="fx-row">
-              <span class="fx-name">PHASER</span>
-              <input type="range" min="0" max="1" step="0.01" bind:value={phaserWet} />
-              <span class="fx-val">{Math.round(phaserWet * 100)}%</span>
-            </div>
-
-            <div class="fx-row fx-row--double">
-              <span class="fx-name">CRUSH</span>
-              <div class="fx-double-sliders">
-                <div class="fx-slider-row">
-                  <span class="fx-sublabel">WET</span>
-                  <input type="range" min="0" max="1" step="0.01" bind:value={bitCrusherWet} />
-                  <span class="fx-val">{Math.round(bitCrusherWet * 100)}%</span>
-                </div>
-                <div class="fx-slider-row">
-                  <span class="fx-sublabel">BITS</span>
-                  <input type="range" min="1" max="16" step="1" bind:value={bitCrusherBits} />
-                  <span class="fx-val">{bitCrusherBits}</span>
-                </div>
-              </div>
-            </div>
-
-            <div class="fx-row fx-row--double">
-              <span class="fx-name">ECHO</span>
-              <div class="fx-double-sliders">
-                <div class="fx-slider-row">
-                  <span class="fx-sublabel">WET</span>
-                  <input type="range" min="0" max="1" step="0.01" bind:value={pingPongWet} />
-                  <span class="fx-val">{Math.round(pingPongWet * 100)}%</span>
-                </div>
-                <div class="fx-slider-row">
-                  <span class="fx-sublabel">TIME</span>
-                  <input type="range" min="0.05" max="1.0" step="0.01" bind:value={pingPongDelayTime} />
-                  <span class="fx-val">{Math.round(pingPongDelayTime * 1000)}ms</span>
-                </div>
-                <div class="fx-slider-row">
-                  <span class="fx-sublabel">FEED</span>
-                  <input type="range" min="0" max="0.85" step="0.01" bind:value={pingPongFeedback} />
-                  <span class="fx-val">{Math.round(pingPongFeedback * 100)}%</span>
-                </div>
-              </div>
-            </div>
-          </section>
+          <PatternPanel
+            bind:this={patternPanelRef}
+            bind:isPatternPlaying
+            rootNote={currentNote + currentOctave}
+            {isPlaying}
+            isReady={isPatternReady}
+          />
 
         </div>
       </div>
+      </div><!-- /controls-wrapper -->
     {/if}
   </div>
 
@@ -481,9 +568,8 @@
     letter-spacing: 1.5rem;
     color: #2c3e50;
     opacity: 0.8;
-    text-shadow: 0 0 40px rgba(255, 255, 255, 0.5);
+    text-shadow: 0 0 40px rgba(255,255,255,0.5);
   }
-
   header p {
     color: #7f8c8d;
     letter-spacing: 0.8rem;
@@ -503,7 +589,15 @@
     padding: 2rem 0;
   }
 
-  /* ── Init button ────────────────────────────────────────────────── */
+  .init-area {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1.5rem;
+    margin: auto;
+    max-width: 520px;
+  }
+
   .big-button {
     background: white;
     border: none;
@@ -514,18 +608,47 @@
     transition: all 1s;
     letter-spacing: 0.5rem;
     box-shadow: 0 10px 30px rgba(0,0,0,0.05);
-    margin: auto;
+    width: 100%;
   }
   .big-button:hover { transform: translateY(-5px); box-shadow: 0 20px 40px rgba(0,0,0,0.1); }
-  .big-button.busy  { opacity: 0.5; animation: pulse-op 2s infinite; }
+  .big-button.busy  { opacity: 0.5; animation: pulse-op 2s infinite; cursor: default; }
+  .big-button:disabled { cursor: default; transform: none; }
 
-  /* ── Two-column layout ───────────────────────────────────────────── */
+  .init-error {
+    width: 100%;
+    background: rgba(192,57,43,0.08);
+    border: 1px solid rgba(192,57,43,0.3);
+    border-radius: 0.75rem;
+    padding: 1.25rem 1.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    text-align: left;
+  }
+  .init-error-icon { font-size: 1.2rem; }
+  .init-error p    { margin: 0; font-size: 0.78rem; color: #c0392b; line-height: 1.5; }
+  .init-error-hint { color: #7f8c8d !important; font-style: italic; }
+  .init-error code {
+    background: rgba(0,0,0,0.06);
+    padding: 0.1em 0.35em;
+    border-radius: 3px;
+    font-size: 0.9em;
+    font-family: monospace;
+  }
+
+  .controls-wrapper {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 1.5rem;
+  }
+
   .controls {
     width: 100%;
     display: grid;
     grid-template-columns: 1fr 1.6fr;
     gap: 3rem;
-    background: rgba(255, 255, 255, 0.45);
+    background: rgba(255,255,255,0.45);
     padding: 4rem;
     border-radius: 2rem;
     backdrop-filter: blur(20px);
@@ -538,303 +661,17 @@
     gap: 2.5rem;
   }
 
-  /* ── Transport ───────────────────────────────────────────────────── */
-  .transport {
-    display: flex;
-    flex-direction: column;
-    gap: 1rem;
-  }
-
-  .toggle-group {
-    display: flex;
-    gap: 0.5rem;
-  }
-
-  .play-button {
-    width: 100%;
-    padding: 2.5rem;
-    font-size: 0.8rem;
-    background: white;
-    color: #2c3e50;
-    border: none;
-    cursor: pointer;
-    letter-spacing: 0.2rem;
-    transition: all 0.5s;
-    box-shadow: 0 5px 15px rgba(0,0,0,0.05);
-  }
-  .play-button.playing { background: #2c3e50; color: white; }
-  .play-button.loading { opacity: 0.5; }
-
-  .harmonics-toggle {
-    flex: 1;
-    padding: 1.2rem 0.5rem;
-    font-size: 0.65rem;
-    background: white;
-    color: #2c3e50;
-    border: none;
-    cursor: pointer;
-    letter-spacing: 0.1rem;
-    transition: all 0.5s;
-    box-shadow: 0 5px 15px rgba(0,0,0,0.05);
-  }
-  .harmonics-toggle.active { background: #8e44ad; color: white; }
-  .ghosts-toggle.active    { background: #2980b9; color: white; }
-
-  .preset-group {
-    display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    gap: 0.4rem;
-  }
-  .preset-group button {
-    padding: 0.7rem 0.3rem;
-    font-size: 0.6rem;
-    background: rgba(255,255,255,0.3);
-    color: #2c3e50;
-    border: 1px solid rgba(0,0,0,0.05);
-    cursor: pointer;
-    letter-spacing: 0.1rem;
-    transition: all 0.3s;
-  }
-  .preset-group button.active { background: #2c3e50; color: white; border-color: #2c3e50; }
-
-  /* ── Chop Section ────────────────────────────────────────────────── */
-  .chop-section {
-    display: flex;
-    flex-direction: column;
-    gap: 0.9rem;
-    padding: 1.5rem;
-    background: rgba(255,255,255,0.25);
-    border-radius: 1rem;
-    border: 1px solid rgba(0,0,0,0.04);
-    transition: border-color 0.3s, background 0.3s;
-  }
-  .chop-section.active {
-    background: rgba(39, 174, 96, 0.08);
-    border-color: rgba(39, 174, 96, 0.3);
-  }
-  .chop-section h3 { margin: 0; font-size: 0.65rem; letter-spacing: 0.25rem; color: #7f8c8d; }
-
-  .chop-toggle {
-    width: 100%;
-    padding: 1rem;
-    font-size: 0.72rem;
-    background: white;
-    color: #2c3e50;
-    border: none;
-    cursor: pointer;
-    letter-spacing: 0.25rem;
-    transition: all 0.4s;
-    box-shadow: 0 3px 10px rgba(0,0,0,0.05);
-  }
-  .chop-toggle.active {
-    background: #27ae60;
-    color: white;
-    animation: chop-pulse 0.5s infinite alternate;
-  }
-
-  .chop-modes {
-    display: flex;
-    gap: 0.4rem;
-  }
-  .chop-modes button {
-    flex: 1;
-    padding: 0.7rem;
-    font-size: 0.6rem;
-    background: rgba(255,255,255,0.4);
-    color: #2c3e50;
-    border: 1px solid rgba(0,0,0,0.06);
-    cursor: pointer;
-    letter-spacing: 0.1rem;
-    transition: all 0.3s;
-  }
-  .chop-modes button.active { background: #2c3e50; color: white; }
-
-  .chop-label { font-weight: 700; color: #27ae60; }
-  .chop-ms    { font-size: 0.6rem; color: #aaa; margin-left: 0.3rem; }
-
-  /* ── Crescendo Section ────────────────────────────────────────────── */
-  .crescendo-section {
-    display: flex;
-    flex-direction: column;
-    gap: 1rem;
-    padding: 1.5rem;
-    background: rgba(255,255,255,0.25);
-    border-radius: 1rem;
-    border: 1px solid rgba(0,0,0,0.04);
-    transition: all 0.5s;
-  }
-  .crescendo-section.firing {
-    background: rgba(192, 57, 43, 0.06);
-    border-color: rgba(192, 57, 43, 0.25);
-  }
-  .crescendo-section h3 { margin: 0; font-size: 0.65rem; letter-spacing: 0.25rem; color: #7f8c8d; }
-
-  .crescendo-trigger {
-    width: 100%;
-    padding: 1.5rem;
-    font-size: 0.75rem;
-    background: #c0392b;
-    color: white;
-    border: none;
-    cursor: pointer;
-    letter-spacing: 0.3rem;
-    transition: all 0.4s;
-    box-shadow: 0 4px 15px rgba(192,57,43,0.25);
-  }
-  .crescendo-trigger:hover:not(:disabled) {
-    background: #e74c3c;
-    transform: translateY(-2px);
-    box-shadow: 0 8px 20px rgba(192,57,43,0.35);
-  }
-  .crescendo-trigger.firing {
-    background: #e67e22;
-    animation: cres-pulse 1.2s ease-in-out infinite alternate;
-  }
-  .crescendo-trigger:disabled { opacity: 0.35; cursor: default; transform: none; }
-
-  .countdown-display {
-    display: flex;
-    align-items: baseline;
-    gap: 0.4rem;
-    flex-wrap: wrap;
-  }
-  .countdown-num  { font-size: 2.2rem; font-weight: 700; color: #e74c3c; line-height: 1; }
-  .countdown-unit { font-size: 0.6rem; letter-spacing: 0.2rem; color: #c0392b; }
-  .countdown-bar  {
-    width: 100%;
-    height: 3px;
-    background: rgba(192,57,43,0.15);
-    border-radius: 2px;
-    overflow: hidden;
-    margin-top: 0.4rem;
-  }
-  .countdown-fill {
-    height: 100%;
-    background: linear-gradient(to right, #e74c3c, #e67e22);
-    transition: width 0.15s linear;
-    border-radius: 2px;
-  }
-
-  /* ── Notes ────────────────────────────────────────────────────────── */
-  .note-grid, .octave-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(42px, 1fr));
-    gap: 0.4rem;
-  }
-  .note-grid button, .octave-grid button {
-    background: rgba(255,255,255,0.3);
-    border: 1px solid rgba(0,0,0,0.05);
-    color: #2c3e50;
-    padding: 0.7rem;
-    cursor: pointer;
-    transition: all 0.3s;
-    font-size: 0.75rem;
-  }
-  .note-grid button.active, .octave-grid button.active {
-    background: #2c3e50;
-    color: white;
-    border-color: #2c3e50;
-  }
-
-  /* ── Sliders ──────────────────────────────────────────────────────── */
-  .control-group        { display: flex; flex-direction: column; gap: 0.5rem; }
-  .control-group.tight  { gap: 0.35rem; }
-
-  .hint {
-    font-size: 0.68rem;
-    color: #7f8c8d;
-    margin: 0.3rem 0 0;
-    font-style: italic;
-  }
-
-  label { color: #2c3e50; font-weight: 600; font-size: 0.75rem; letter-spacing: 0.05rem; }
-  input[type="range"] { accent-color: #2c3e50; width: 100%; }
-
-  /* ── FX Rack ──────────────────────────────────────────────────────── */
-  .fx-section {
-    padding: 1.5rem;
-    background: rgba(255,255,255,0.25);
-    border-radius: 1rem;
-    border: 1px solid rgba(0,0,0,0.04);
-    display: flex;
-    flex-direction: column;
-    gap: 1rem;
-  }
-  .fx-section h3 { margin: 0; font-size: 0.65rem; letter-spacing: 0.25rem; color: #7f8c8d; }
-
-  .fx-row {
-    display: grid;
-    grid-template-columns: 60px 1fr 36px;
-    align-items: center;
-    gap: 0.7rem;
-  }
-  .fx-name {
-    font-size: 0.62rem;
-    font-weight: 700;
-    letter-spacing: 0.08rem;
-    color: #2c3e50;
-  }
-  .fx-val {
-    font-size: 0.62rem;
-    color: #7f8c8d;
-    text-align: right;
-    white-space: nowrap;
-  }
-
-  .fx-row--double {
-    grid-template-columns: 60px 1fr;
-    align-items: flex-start;
-  }
-  .fx-double-sliders {
-    display: flex;
-    flex-direction: column;
-    gap: 0.4rem;
-  }
-  .fx-slider-row {
-    display: grid;
-    grid-template-columns: 28px 1fr 36px;
-    align-items: center;
-    gap: 0.5rem;
-  }
-  .fx-sublabel {
-    font-size: 0.55rem;
-    color: #aaa;
-    letter-spacing: 0.05rem;
-  }
-
-  /* ── Animations ───────────────────────────────────────────────────── */
-  @keyframes breathe {
-    0%   { transform: scale(1);   box-shadow: 0 0 0px rgba(44,62,80,0); }
-    50%  { transform: scale(1.1); box-shadow: 0 0 20px rgba(44,62,80,0.5); }
-    100% { transform: scale(1);   box-shadow: 0 0 0px rgba(44,62,80,0); }
-  }
-  .note-grid button.breathing {
-    animation: breathe 33s infinite ease-in-out alternate;
-    z-index: 10;
-  }
-
-  @keyframes pulse-op {
-    0%   { opacity: 0.5; }
-    50%  { opacity: 1; }
-    100% { opacity: 0.5; }
-  }
-
-  @keyframes chop-pulse {
-    from { box-shadow: 0 0 0px rgba(39,174,96,0); }
-    to   { box-shadow: 0 0 12px rgba(39,174,96,0.5); }
-  }
-
-  @keyframes cres-pulse {
-    from { box-shadow: 0 4px 15px rgba(230,126,34,0.2); }
-    to   { box-shadow: 0 4px 30px rgba(230,126,34,0.7); }
-  }
-
-  /* ── Footer ───────────────────────────────────────────────────────── */
   footer {
     color: #7f8c8d;
     font-size: 0.75rem;
     margin-top: 2rem;
     letter-spacing: 0.2rem;
     font-weight: 600;
+  }
+
+  @keyframes pulse-op {
+    0%   { opacity: 0.5; }
+    50%  { opacity: 1; }
+    100% { opacity: 0.5; }
   }
 </style>

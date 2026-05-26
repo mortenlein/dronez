@@ -1,4 +1,5 @@
 import * as Tone from 'tone';
+import { celloSamples } from './sampleManifest.js';
 
 const EngineState = {
   UNINITIALIZED: 'UNINITIALIZED',
@@ -72,6 +73,19 @@ class DroneEngine {
     this._crescendoFadeTimeout  = null;
     this.isCrescendoing         = false;
     this._crescendoStartGain    = 0.3;
+
+    // ── Bloom overlay state ───────────────────────────────────────────────
+    // Bloom is an overlay on top of user-set values.
+    // Setter methods store the user's base value here; _apply*() blends
+    // base + bloom before pushing to Tone.js nodes.
+    //
+    // JUCE migration note: bloom amount maps to a named automation parameter.
+    this._bloom        = 0;     // 0–1
+    this._washBase     = 0.8;
+    this._gritBase     = 0.1;
+    this._ppDelayBase  = 0.3;
+    this._ppFeedBase   = 0.3;
+    this._ppWetBase    = 0;
   }
 
   get isLoaded() {
@@ -110,19 +124,42 @@ class DroneEngine {
       this.autoPanner.start();
       // Note: Phaser has no .start() — its internal LFOs start automatically on construction
 
+      // Load from local public/samples/cello/ — see sampleManifest.js for paths.
+      // onerror fires if any sample URL returns a network error or 404.
+      let _loadError = null;
       this.sampler = new Tone.Sampler({
-        urls: { C2: "C2.mp3", G2: "G2.mp3", C3: "C3.mp3", G3: "G3.mp3", C4: "C4.mp3" },
-        baseUrl: "https://raw.githubusercontent.com/nbrosowsky/tonejs-instruments/master/samples/cello/"
+        urls:    celloSamples.urls,
+        baseUrl: celloSamples.baseUrl,
+        onerror: (err) => { _loadError = err; },
       });
 
       [this.layer1Gain, this.layer2Gain, this.subGain, this.octaveGain, this.powerFifthGain, this.ghostGain]
         .forEach(g => this.sampler.connect(g));
 
-      await Tone.loaded();
+      // Tone.loaded() resolves once all registered buffers finish (success or fail).
+      // A 15-second hard timeout prevents an infinite wait when samples are absent.
+      const LOAD_TIMEOUT_MS = 15_000;
+      await Promise.race([
+        Tone.loaded(),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error('SAMPLE_TIMEOUT')), LOAD_TIMEOUT_MS)
+        ),
+      ]);
+
+      if (_loadError) {
+        this.state   = EngineState.ERROR;
+        this.loadErrorMessage = 'One or more cello samples failed to load. ' +
+          'Place C2/G2/C3/G3/C4.mp3 in public/samples/cello/ and refresh.';
+        return false;
+      }
+
       this.state = EngineState.READY;
       return true;
     } catch (e) {
       this.state = EngineState.ERROR;
+      this.loadErrorMessage = e.message === 'SAMPLE_TIMEOUT'
+        ? 'Sample load timed out (> 15 s). Are the .mp3 files in public/samples/cello/?'
+        : 'Audio engine error: ' + e.message;
       return false;
     }
   }
@@ -222,20 +259,18 @@ class DroneEngine {
     if (this.state === EngineState.PLAYING) this.state = EngineState.READY;
   }
 
-  // ── Existing Controls ──────────────────────────────────────────────────
+  // ── Existing Controls (bloom-aware) ───────────────────────────────────
 
   setWash(val) {
     if (this.state === EngineState.UNINITIALIZED) return;
-    this.reverb.wet.rampTo(0.3 + (val * 0.6), 0.1);
-    this.reverb.decay = 10 + (val * 40);
-    this.filter.frequency.rampTo(4000 - (val * 3700), 0.1);
-    this.chorus.wet.rampTo(val * 0.4, 0.1);
+    this._washBase = Math.max(0, Math.min(1, val));
+    this._applyWash();
   }
 
   setGrit(val) {
     if (this.state === EngineState.UNINITIALIZED) return;
-    this.dist.wet.rampTo(val * 0.6, 0.1);
-    this.dist.distortion = val * 0.4;
+    this._gritBase = Math.max(0, Math.min(1, val));
+    this._applyGrit();
   }
 
   setPreset(presetName) {
@@ -320,9 +355,69 @@ class DroneEngine {
   /** delayTime: seconds  feedback: 0–1  wet: 0–1 */
   setPingPongDelay(delayTime, feedback, wet) {
     if (this.state === EngineState.UNINITIALIZED) return;
-    this.pingPong.delayTime.rampTo(delayTime, 0.2);
-    this.pingPong.feedback.rampTo(feedback, 0.2);
-    this.pingPong.wet.rampTo(wet, 0.2);
+    this._ppDelayBase = delayTime;
+    this._ppFeedBase  = feedback;
+    this._ppWetBase   = wet;
+    this._applyPingPong();
+  }
+
+  // ── Bloom overlay ─────────────────────────────────────────────────────
+
+  /**
+   * Apply a bloom amount (0–1) as an overlay on top of the user-set
+   * wash / grit / pingpong values already stored as base values.
+   *
+   * Bloom effects on DroneEngine:
+   *  - Reverb wet and decay rise (more wash)
+   *  - PingPong wet and feedback nudge upward (trailing echoes)
+   *  - Grit/distortion fades out (cleaner, more atmospheric)
+   *
+   * Bloom does NOT permanently overwrite user slider positions.
+   * Moving a slider while bloom is active will re-blend immediately.
+   *
+   * JUCE migration: expose as a named automation parameter "Bloom".
+   *
+   * @param {number} amount  0–1
+   */
+  setBloom(amount) {
+    if (this.state === EngineState.UNINITIALIZED) return;
+    this._bloom = Math.max(0, Math.min(1, amount));
+    this._applyWash();
+    this._applyGrit();
+    this._applyPingPong();
+  }
+
+  // ── Private blend helpers ─────────────────────────────────────────────
+
+  _applyWash() {
+    const w = this._washBase;
+    const b = this._bloom;
+    // Bloom boosts reverb wet (up to +0.25) and extends decay (up to +20 s)
+    const reverbWet   = Math.min(0.95, 0.3 + (w * 0.6) + (b * 0.25));
+    const reverbDecay = 10 + (w * 40) + (b * 20);
+    this.reverb.wet.rampTo(reverbWet, 0.3);
+    this.reverb.decay = reverbDecay;
+    // Filter and chorus driven purely by wash (no bloom offset — avoids
+    // conflicting with crescendo's own filter automation)
+    this.filter.frequency.rampTo(4000 - (w * 3700), 0.1);
+    this.chorus.wet.rampTo(w * 0.4, 0.1);
+  }
+
+  _applyGrit() {
+    // Bloom reduces grit: at bloom=1 only 30 % of user grit remains
+    const effective   = this._gritBase * (1 - this._bloom * 0.7);
+    this.dist.wet.rampTo(effective * 0.6, 0.3);
+    this.dist.distortion = effective * 0.4;
+  }
+
+  _applyPingPong() {
+    const b   = this._bloom;
+    // Bloom nudges wet up to +0.30 and feedback up to +0.15 (tasteful trails)
+    const wet  = Math.min(0.85, this._ppWetBase  + b * 0.30);
+    const feed = Math.min(0.80, this._ppFeedBase + b * 0.15);
+    this.pingPong.delayTime.rampTo(this._ppDelayBase, 0.2);
+    this.pingPong.feedback.rampTo(feed, 0.3);
+    this.pingPong.wet.rampTo(wet, 0.3);
   }
 
   // ── Chop / Stutter Mode ────────────────────────────────────────────────

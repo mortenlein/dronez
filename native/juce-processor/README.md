@@ -398,13 +398,289 @@ evolving instead of obviously looping.
 
 ---
 
+---
+
+## Drone Cloud (`dronez-juce-drone-cloud-v1`)
+
+A sound-behaviour correction.  The previous "one immortal looping voice per
+layer" strategy was fundamentally wrong for Dronez: each of the three layers
+was a single voice looping the **same** cello sample with the **same** loop
+period, so the ear locked onto the sample's restart identity and a periodic
+loop feel — no amount of longer crossfade or extra reverb removed it.
+
+### New strategy — asynchronous voice cycling
+
+Each layer no longer relies on one endless loop.  Instead it **continuously
+spawns short-lived voices** that fade in, hold, fade out and self-clear.  New
+voices spawn before old ones finish, so a layer is always a moving overlap of
+3–4 voices.  No single sample-loop cycle is ever heard end-to-end, so there is
+no perceptible restart point.
+
+| Mechanism | Detail |
+|---|---|
+| Voice lifetime | Each spawn gets a finite `setNextLifetime(hold)`; after hold it auto-releases (long ADSR tail) and self-clears |
+| Respawn cadence | Root 3.7 s / Fifth 4.3 s / Sub 5.1 s base, ± 30 % jitter — incommensurate, never lock into a common cycle |
+| Fade shape | Long attacks (2.5 / 3.5 / 4.5 s) + long releases (5 / 6 / 7 s) → voices overlap heavily, wash accumulates |
+| Per-voice variation | Random start offset (0–90 %), random detune (± 4–6 cents), random gain (velocity) — every voice is distinct |
+| Pitch change | A live MIDI note arms an immediate respawn on all layers; old voices ring out → smooth glide, not a hard retrigger |
+| Reverb | Now part of the drone identity: baseline wet 0.40, roomSize 0.92, always active; bloom pushes wet → 0.90 to deepen the wash |
+| Voice counts | Root 8, Fifth 6, Sub 6 — headroom so a spawn never steals a still-audible voice |
+| Base layer gains | Lowered (0.26 / 0.20 / 0.16) to account for 3–4 voice overlap without clipping |
+
+### Audio-thread safety
+
+- No heap allocation in `processBlock`: `juce::Random::nextFloat` is alloc-free,
+  pending setters write plain floats, MidiBuffer members are pre-allocated.
+- No locks.  Respawn countdowns are plain ints decremented per block.
+- `LoopingSamplerVoice` is unchanged in structure — it gained `setNextLifetime`
+  / `setNextDetuneCents` and a per-sample lifetime countdown only.
+
+### What changed perceptually
+
+- The repeating-bow / sample-restart identity is gone — there is no master loop
+  cycle to lock onto.
+- The drone reads as a continuous, evolving cloud: overlapping fades + always-on
+  reverb glue the layers into a single wash.
+- Bloom now clearly intensifies the wash rather than nudging a wet level.
+- Harmonic body (root / fifth / sub) remains; detune adds gentle chorusing.
+- START swells in via the long attacks; STOP fades cleanly via the release tails
+  + masterGainSmooth.
+
+### Remaining weaknesses
+
+- Layer levels were set conservatively (can't auto-verify loudness here); the
+  summed cloud may sit a touch quiet — tune base gains by ear.
+- A single isolated cello sample is still the only source material; richer
+  multisample content would further reduce any residual timbral sameness.
+- Spawns fire at block start (sub-ms timing error) — inaudible for a drone but
+  not sample-accurate.
+- No performer control over cloud density/rate yet (all constants).
+
+### Build results (2026-05-25)
+
+| Target | Result |
+|---|---|
+| DronezProcessor_Standalone | ✅ clean build; launches and runs without crash |
+| DronezProcessor_VST3       | ✅ clean build |
+| install_vst3.ps1           | ✅ 5/5 samples + plugin installed |
+
+> Build note: `build_windows.ps1` uses PowerShell 7 syntax (`?.`).  On a machine
+> with only Windows PowerShell 5.1 and cmake not on PATH, build directly with the
+> VS-bundled cmake at
+> `…\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe`.
+
+---
+
+---
+
+---
+
+## Drone Wash Controls (`dronez-juce-drone-wash-controls-v1`)
+
+Corrective sound-design pass based on user listening feedback.  No new
+engine features — existing audio architecture corrected and controls made
+honest.
+
+### User feedback addressed
+
+| Feedback | Fix |
+|---|---|
+| Same note/sample still noticeable | Wider respawn jitter (±50%), randomised voice hold ±25% |
+| BLOOM acts as reverb — misleading | REVERB is now the explicit reverb control; BLOOM is a separate macro |
+| Fifths/harmonics not audible | Fifth gain 0.20→0.24, root 0.26→0.22; octave replaces sub (+12 not −12) |
+| Bloom washes everything out | BLOOM adds only +0.10 wet on top of REVERB, not the base reverb |
+| Pattern forced quiet by bloom | Bloom reduction on pattern: 80% → 20% — slider has authority again |
+| Stop/start OK | Unchanged |
+
+### New control model
+
+| Control | Before | After |
+|---|---|---|
+| REVERB | did not exist | 0–1 slider; default 0.70; explicit wash/wet level |
+| BLOOM  | sole reverb control | performance macro: +wet, −dry, minimal pattern reduction |
+| PATTERN VOL | overridden by bloom at 80% | authoritative; bloom reduces by ≤20% only |
+
+**REVERB formula:**
+```
+wet = reverb × 0.85 + bloom × 0.10
+dry = 1.0 − reverb × 0.55 − bloom × 0.15  (min 0.10)
+```
+
+At default REVERB=0.70, BLOOM=0:  wet=0.595, dry=0.615 — atmospheric wash
+At REVERB=0.70, BLOOM=1.0:        wet=0.695, dry=0.465 — deeper bloom push
+At REVERB=0.00, BLOOM=0:          wet=0.000, dry=1.000  — fully dry (diagnostic)
+
+### Harmonic layer changes
+
+Sub-octave (−12 semitones) replaced by **octave (+12 semitones)**.
+
+| Before | After |
+|---|---|
+| root + fifth (+7) + sub-octave (−12) | root + fifth (+7) + octave (+12) |
+
+**Why:** The sub-octave was a pitched-down cello sample. On the available
+C2–C4 range material this sounded muddy, masked by the root's low body, and
+did not register as a distinct harmonic layer.  The octave layer (+12) is the
+same pitch class as the root, one octave higher — bright, unmistakably
+consonant, and clearly audible above the root in a mix.
+
+**Gain rebalance:**
+
+| Layer | Before | After |
+|---|---|---|
+| Root   | 0.26 | 0.22 (reduced to give harmonics room) |
+| Fifth  | 0.20 | 0.24 (increased — now clearly audible) |
+| Octave | 0.16 | 0.22 (increased — bright, present)    |
+
+### Repeated-sample reduction
+
+| Mechanism | Before | After |
+|---|---|---|
+| Respawn interval jitter | ±30 % | ±50 % |
+| Voice hold-time jitter  | fixed | ±25 % per voice |
+
+These changes widen the spread of when voices enter and exit, making it
+harder to lock onto any single voice's identity.
+
+### Honest remaining limitation
+
+> **Source material is the binding constraint.**
+>
+> All three drone layers use the same five cello MP3s (C2, G2, C3, G3, C4).
+> These are 3–6 second recordings of single sustained bowed notes.  Even
+> with async voice cycling, wider jitter, and long crossfades, a careful
+> listener on headphones can still identify the characteristic bow attack and
+> timbre of the individual samples — especially at higher gain levels and
+> lower reverb settings.
+>
+> **No code change can fully solve short, recognisable source material.**
+>
+> Meaningful further reduction requires either:
+> 1. Longer, more even sustain recordings (10+ seconds per note)
+> 2. Multiple velocity layers / round-robin samples per pitch
+> 3. Granular scatter synthesis across the existing buffers
+>
+> At REVERB ≥ 0.60 and moderate bloom the repetition is effectively masked
+> in practice; at REVERB=0 and slow-spawning conditions it is audible.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `Source/PluginProcessor.h` | Added `reverbParam`, `reverbSmooth`; renamed sub→oct throughout; updated comments |
+| `Source/PluginProcessor.cpp` | Added `reverb` APVTS param; applyMidiNote +12 not −12; gain rebalance; new reverb formula; ±50% jitter; hold-time jitter |
+| `Source/PluginEditor.h` | Added `reverbLabel`, `reverbSlider`, `reverbAttachment` |
+| `Source/PluginEditor.cpp` | REVERB slider (teal); window 400→460; updated paint() y-coords; status shows layer intervals |
+
+### Build results (2026-05-26)
+
+| Target | Result |
+|---|---|
+| DronezProcessor_Standalone | ✅ clean build |
+| DronezProcessor_VST3       | ✅ clean build |
+| install_vst3.ps1           | ✅ 5/5 samples + plugin installed |
+
+---
+
+## Recommended next task (after `dronez-juce-drone-wash-controls-v1`)
+
+`dronez-sample-pack-v1` — sample variation infrastructure (see section below)
+or `dronez-juce-cloud-density-param` — Density slider for cloud thickness.
+
+---
+
+---
+
+## Sample Variation Infrastructure (`dronez-sample-pack-v1`)
+
+Adds support for multiple sample variations per note, enabling random round-robin
+selection at voice spawn time.  The DSP architecture is unchanged.
+
+### Problem addressed
+
+With only one sample per note (5 total), the async cloud engine's jitter, detune,
+and crossfade reduce repetition but cannot hide the cello's timbral identity
+entirely.  With 2–4 variations per note, each cloud voice can draw from a
+different take, so consecutive overlapping voices differ in timbre and the ear
+cannot lock onto a single repeating identity.
+
+### Sample layout — two modes (auto-detected)
+
+```
+public/samples/cello/
+  C2/               <- variation subdirectory (new)
+    var1.mp3
+    var2.mp3
+    var3.mp3
+  G2/               <- empty (only .gitkeep) -> falls back to G2.mp3
+    .gitkeep
+  C2.mp3            <- flat file fallback (legacy, still works)
+  G2.mp3
+  ...
+```
+
+Detection priority:
+1. **Subdirectory `C2/`** — `*.mp3` files sorted alphabetically, up to 8 loaded.
+2. **Flat `C2.mp3`** — legacy single-file layout.  Used if subdirectory absent or empty.
+
+Both layouts can coexist.
+
+### How random selection works (no heap allocation)
+
+`spawnLayerVoice()` (audio thread):
+1. `getNoteSlot(midiNote)` returns slot 0–4 for C2/G2/C3/G3/C4.
+2. Picks `varIdx = rng.nextFloat() * variationCount[slot]` — uniform random.
+3. Calls `v->setNextSoundOverride(variationSounds[slot][varIdx])` on all voices.
+4. Fires the MIDI note-on.
+5. The spawned voice consumes `pendingSoundOverride` in `startNote()` and plays
+   that specific DronezSamplerSound.
+
+`pendingSoundOverride` follows the same pending-value pattern as
+`pendingDetuneCents` etc. — set before note-on, consumed once, reset to nullptr.
+
+### Files changed
+
+| File | Change |
+|---|---|
+| `Source/LoopingSamplerVoice.h` | Added `setNextSoundOverride()`, `pendingSoundOverride`, override logic in `startNote()` |
+| `Source/PluginProcessor.h` | Added `kNumNoteSlots`, `kMaxVariations`, `variationSounds[][]`, `variationCount[]`, `getNoteSlot()` |
+| `Source/PluginProcessor.cpp` | `getNoteSlot()` impl; `loadCelloSamples()` dual-layout detection; `spawnLayerVoice()` variation pick |
+| `public/samples/cello/README.md` | Full layout + recording guidance |
+| `public/samples/cello/C2–C4/.gitkeep` | Empty variation subdirs — fall back to flat files until real takes added |
+
+### Fallback behavior
+
+| Condition | Behavior |
+|---|---|
+| Subdir with >=1 `.mp3` | Variation layout active — random selection per spawn |
+| Subdir empty / only `.gitkeep` | Falls back to flat `C2.mp3` silently |
+| Neither subdir nor flat | Slot skipped; drone silent on those notes |
+
+### Build results (2026-05-26)
+
+| Target | Result |
+|---|---|
+| DronezProcessor_Standalone | OK clean build |
+| DronezProcessor_VST3       | OK clean build |
+| install_vst3.ps1           | OK 5/5 samples + plugin installed |
+
+### Remaining limitation
+
+> **No sample variations exist yet.**  The `.gitkeep`-only subdirectories fall
+> back to the original flat MP3s so this build is sonically identical to the
+> previous one.  The infrastructure is in place; improvement requires recording.
+>
+> See `public/samples/cello/README.md` for recording guidance
+> (10-20 s takes, soft bow attack, 3-4 variations per note).
+
+---
+
 ## Recommended next task
 
-`dronez-juce-living-drone-v2` — add subtle cents detune between layers
-(±3–8 cents per layer via a pitchRatio nudge in LoopingSamplerVoice).
-This is the single remaining improvement that would most increase the "live
-ensemble" feeling without over-engineering.
+**Option A — `dronez-sample-recording-session`** (highest impact on sound):
+Record 2–4 cello variations per note (10+ second sustains, varied bow character)
+and place them in the `C2/`, `G2/`, etc. subdirectories.
 
-Alternatively: `dronez-juce-richness-param` — expose a single "Richness"
-slider (0–1) that blends the fifth/sub layer gains from 0 to their current
-values, giving the performer real-time control over drone density.
+**Option B — `dronez-juce-cloud-density-param`** (next DSP task):
+Expose one "Density" slider (0–1) scaling the per-layer respawn intervals
+(sparse to thick overlap) — one parameter, no new engine.
